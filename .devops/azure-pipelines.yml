@@ -1,0 +1,383 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# CI/CD Pipeline  —  ticket-driven, multi-language, one-click prod approval
+# ─────────────────────────────────────────────────────────────────────────────
+# Stages:
+#   1. validate    — lint, unit tests, security scan
+#   2. build       — compile / package per runtime, push image to ACR
+#   3. deploy-dev  — auto deploy to dev
+#   4. deploy-stg  — auto deploy to staging slot
+#   5. approve     — *** ONE APPROVAL BUTTON *** (environment gate)
+#   6. deploy-prod — swap staging → production slot
+# ─────────────────────────────────────────────────────────────────────────────
+
+trigger:
+  branches:
+    include:
+      - main
+      - "feature/*"
+      - "fix/*"
+      - "hotfix/*"
+  paths:
+    exclude:
+      - "*.md"
+      - ".devops/docs/**"
+
+pr:
+  branches:
+    include:
+      - main
+
+parameters:
+  - name: ticketNumber
+    displayName: "Ticket Number (e.g. PROJ-1234)"
+    type: string
+    default: "$(Build.SourceBranchName)"
+
+  - name: runtime
+    displayName: "Runtime"
+    type: string
+    default: "node"
+    values: [dotnet, node, python, java, go, php]
+
+  - name: forceFullDeploy
+    displayName: "Force full deploy (skip cache)"
+    type: boolean
+    default: false
+
+variables:
+  - group: "pipeline-secrets"          # maps to Key Vault via variable group
+  - name: ACR_LOGIN_SERVER
+    value: "$(acr-login-server)"       # injected from variable group
+  - name: APP_SERVICE_NAME
+    value: "$(app-service-name)"
+  - name: RESOURCE_GROUP
+    value: "$(resource-group-name)"
+  - name: IMAGE_NAME
+    value: "$(ACR_LOGIN_SERVER)/$(APP_SERVICE_NAME)"
+  - name: IMAGE_TAG
+    value: "$(Build.BuildId)-${{ parameters.ticketNumber }}"
+  - name: TICKET
+    value: "${{ parameters.ticketNumber }}"
+  - name: RUNTIME
+    value: "${{ parameters.runtime }}"
+
+# ─── Stage 1: Validate ────────────────────────────────────────────────────────
+stages:
+  - stage: Validate
+    displayName: "Validate — Lint & Test"
+    jobs:
+      - job: Lint
+        displayName: "Lint & Unit Tests"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - checkout: self
+            fetchDepth: 0
+
+          - task: NodeTool@0
+            condition: eq(variables['RUNTIME'], 'node')
+            inputs:
+              versionSpec: "18.x"
+            displayName: "Install Node.js"
+
+          - task: UsePythonVersion@0
+            condition: eq(variables['RUNTIME'], 'python')
+            inputs:
+              versionSpec: "3.11"
+            displayName: "Install Python"
+
+          - task: JavaToolInstaller@0
+            condition: eq(variables['RUNTIME'], 'java')
+            inputs:
+              versionSpec: "17"
+              jdkArchitectureOption: "x64"
+              jdkSourceOption: "PreInstalled"
+            displayName: "Install Java"
+
+          - task: UseDotNet@2
+            condition: eq(variables['RUNTIME'], 'dotnet')
+            inputs:
+              version: "8.x"
+            displayName: "Install .NET"
+
+          - script: |
+              echo "##[section]Running linter for runtime: $(RUNTIME)"
+              case "$(RUNTIME)" in
+                node)
+                  npm ci
+                  npm run lint
+                  npm test -- --ci --coverage
+                  ;;
+                python)
+                  pip install -r requirements.txt
+                  pip install flake8 pytest pytest-cov
+                  flake8 .
+                  pytest --cov=. --cov-report=xml
+                  ;;
+                dotnet)
+                  dotnet restore
+                  dotnet build --no-restore -c Release
+                  dotnet test --no-build -c Release --collect:"XPlat Code Coverage"
+                  ;;
+                java)
+                  ./mvnw verify
+                  ;;
+                go)
+                  go vet ./...
+                  go test ./... -coverprofile=coverage.out
+                  ;;
+                php)
+                  composer install
+                  ./vendor/bin/phpunit --coverage-clover coverage.xml
+                  ;;
+              esac
+            displayName: "Lint + Unit Test"
+
+          - task: PublishTestResults@2
+            condition: succeededOrFailed()
+            inputs:
+              testResultsFormat: "JUnit"
+              testResultsFiles: "**/TEST-*.xml"
+              mergeTestResults: true
+              testRunTitle: "Unit Tests — $(TICKET)"
+
+          - task: PublishCodeCoverageResults@2
+            condition: succeededOrFailed()
+            inputs:
+              summaryFileLocation: "**/coverage*.xml"
+
+      - job: SecurityScan
+        displayName: "Security Scan (SAST)"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - checkout: self
+          - task: CredScan@3
+            displayName: "Credential Scanner"
+          - script: |
+              docker run --rm -v "$(pwd):/src" ghcr.io/aquasecurity/trivy:latest \
+                fs /src --exit-code 1 --severity HIGH,CRITICAL
+            displayName: "Trivy filesystem scan"
+            continueOnError: true
+
+# ─── Stage 2: Build ───────────────────────────────────────────────────────────
+  - stage: Build
+    displayName: "Build & Push Container"
+    dependsOn: Validate
+    condition: succeeded()
+    jobs:
+      - job: BuildImage
+        displayName: "Build Docker image"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - checkout: self
+
+          - task: Docker@2
+            displayName: "Login to ACR"
+            inputs:
+              command: login
+              containerRegistry: "sc-acr"  # service connection name
+
+          - script: |
+              # Choose Dockerfile per runtime if not using a custom one
+              DOCKERFILE="Dockerfile"
+              if [ ! -f "$DOCKERFILE" ]; then
+                DOCKERFILE=".devops/dockerfiles/Dockerfile.$(RUNTIME)"
+              fi
+              docker build \
+                --file "$DOCKERFILE" \
+                --tag "$(IMAGE_NAME):$(IMAGE_TAG)" \
+                --tag "$(IMAGE_NAME):latest" \
+                --build-arg TICKET="$(TICKET)" \
+                --build-arg BUILD_ID="$(Build.BuildId)" \
+                --label "ticket=$(TICKET)" \
+                --label "build=$(Build.BuildId)" \
+                .
+            displayName: "Docker build"
+
+          - script: |
+              docker push "$(IMAGE_NAME):$(IMAGE_TAG)"
+              docker push "$(IMAGE_NAME):latest"
+            displayName: "Docker push to ACR"
+
+          - script: |
+              docker run --rm \
+                -v /var/run/docker.sock:/var/run/docker.sock \
+                ghcr.io/aquasecurity/trivy:latest \
+                image --exit-code 1 --severity CRITICAL \
+                "$(IMAGE_NAME):$(IMAGE_TAG)"
+            displayName: "Container image scan"
+            continueOnError: true
+
+          - task: PublishPipelineArtifact@1
+            inputs:
+              targetPath: "$(System.DefaultWorkingDirectory)"
+              artifact: "build-$(TICKET)-$(Build.BuildId)"
+              publishLocation: "pipeline"
+
+# ─── Stage 3: Deploy Dev ─────────────────────────────────────────────────────
+  - stage: DeployDev
+    displayName: "Deploy → Dev"
+    dependsOn: Build
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+    variables:
+      ENVIRONMENT_SUFFIX: "dev"
+    jobs:
+      - deployment: DeployDev
+        displayName: "Deploy to Dev environment"
+        environment: "dev"           # no approval required
+        pool:
+          vmImage: "ubuntu-latest"
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - template: steps/deploy-app-service.yml
+                  parameters:
+                    environmentSuffix: "dev"
+                    ticketNumber: "$(TICKET)"
+                    imageTag: "$(IMAGE_TAG)"
+
+# ─── Stage 4: Deploy Staging ──────────────────────────────────────────────────
+  - stage: DeployStaging
+    displayName: "Deploy → Staging"
+    dependsOn: DeployDev
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: DeployStaging
+        displayName: "Deploy to Staging slot"
+        environment: "staging"       # no approval required
+        pool:
+          vmImage: "ubuntu-latest"
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - template: steps/deploy-app-service.yml
+                  parameters:
+                    environmentSuffix: "staging"
+                    ticketNumber: "$(TICKET)"
+                    imageTag: "$(IMAGE_TAG)"
+
+                - script: |
+                    echo "Running smoke tests against staging..."
+                    STAGING_URL="https://$(APP_SERVICE_NAME)-staging.azurewebsites.net"
+                    curl -sf "$STAGING_URL/health" | grep -q '"status":"ok"'
+                    echo "Smoke test passed for ticket $(TICKET)"
+                  displayName: "Smoke test staging"
+
+# ─── Stage 5: APPROVAL GATE ───────────────────────────────────────────────────
+  - stage: WaitForApproval
+    displayName: "★ Approve Production Deploy ★"
+    dependsOn: DeployStaging
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: ApprovalGate
+        displayName: "Waiting for approval — ticket $(TICKET)"
+        # The 'production-approval' environment is configured in Azure DevOps
+        # with a required approval check (Approvals & Checks → Approvals).
+        # Add approver emails there. This job will pause until someone clicks Approve.
+        environment: "production-approval"
+        pool:
+          vmImage: "ubuntu-latest"
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - script: |
+                    echo "──────────────────────────────────────────────"
+                    echo "  APPROVAL REQUESTED"
+                    echo "  Ticket  : $(TICKET)"
+                    echo "  Image   : $(IMAGE_NAME):$(IMAGE_TAG)"
+                    echo "  Build   : $(Build.BuildId)"
+                    echo "  Branch  : $(Build.SourceBranch)"
+                    echo "──────────────────────────────────────────────"
+                  displayName: "Print deployment summary"
+
+# ─── Stage 6: Deploy Production ───────────────────────────────────────────────
+  - stage: DeployProd
+    displayName: "Deploy → Production (slot swap)"
+    dependsOn: WaitForApproval
+    condition: succeeded()
+    jobs:
+      - deployment: DeployProd
+        displayName: "Swap staging → production"
+        environment: "production"
+        pool:
+          vmImage: "ubuntu-latest"
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureCLI@2
+                  displayName: "Deploy to staging slot"
+                  inputs:
+                    azureSubscription: "sc-$(RESOURCE_GROUP)"
+                    scriptType: "bash"
+                    scriptLocation: "inlineScript"
+                    inlineScript: |
+                      az webapp config container set \
+                        --name "$(APP_SERVICE_NAME)" \
+                        --resource-group "$(RESOURCE_GROUP)" \
+                        --slot staging \
+                        --container-image-name "$(IMAGE_NAME):$(IMAGE_TAG)"
+
+                - task: AzureCLI@2
+                  displayName: "Swap staging → production"
+                  inputs:
+                    azureSubscription: "sc-$(RESOURCE_GROUP)"
+                    scriptType: "bash"
+                    scriptLocation: "inlineScript"
+                    inlineScript: |
+                      az webapp deployment slot swap \
+                        --name "$(APP_SERVICE_NAME)" \
+                        --resource-group "$(RESOURCE_GROUP)" \
+                        --slot staging \
+                        --target-slot production
+
+                      echo "Production swap complete for ticket $(TICKET)"
+                      echo "Image: $(IMAGE_NAME):$(IMAGE_TAG)"
+
+                - task: AzureCLI@2
+                  displayName: "Post-deploy health check"
+                  inputs:
+                    azureSubscription: "sc-$(RESOURCE_GROUP)"
+                    scriptType: "bash"
+                    scriptLocation: "inlineScript"
+                    inlineScript: |
+                      PROD_URL=$(az webapp show \
+                        --name "$(APP_SERVICE_NAME)" \
+                        --resource-group "$(RESOURCE_GROUP)" \
+                        --query defaultHostName -o tsv)
+
+                      for i in 1 2 3; do
+                        STATUS=$(curl -sf -o /dev/null -w "%{http_code}" "https://$PROD_URL/health")
+                        if [ "$STATUS" = "200" ]; then
+                          echo "Health check passed (attempt $i)"
+                          exit 0
+                        fi
+                        echo "Attempt $i failed (HTTP $STATUS), retrying..."
+                        sleep 10
+                      done
+
+                      echo "Health check failed — triggering auto-rollback"
+                      az webapp deployment slot swap \
+                        --name "$(APP_SERVICE_NAME)" \
+                        --resource-group "$(RESOURCE_GROUP)" \
+                        --slot production \
+                        --target-slot staging
+                      exit 1
+
+                - task: AzureCLI@2
+                  displayName: "Tag release in ACR"
+                  inputs:
+                    azureSubscription: "sc-$(RESOURCE_GROUP)"
+                    scriptType: "bash"
+                    scriptLocation: "inlineScript"
+                    inlineScript: |
+                      az acr import \
+                        --name "$(ACR_LOGIN_SERVER)" \
+                        --source "$(IMAGE_NAME):$(IMAGE_TAG)" \
+                        --image "$(APP_SERVICE_NAME):release-$(TICKET)-$(Build.BuildId)" \
+                        2>/dev/null || true

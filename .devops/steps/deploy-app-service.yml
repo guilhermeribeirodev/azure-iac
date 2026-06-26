@@ -1,0 +1,47 @@
+parameters:
+  - name: environmentSuffix
+    type: string
+  - name: ticketNumber
+    type: string
+  - name: imageTag
+    type: string
+
+steps:
+  - task: AzureCLI@2
+    displayName: "Deploy to ${{ parameters.environmentSuffix }}"
+    inputs:
+      azureSubscription: "sc-$(RESOURCE_GROUP)"
+      scriptType: "bash"
+      scriptLocation: "inlineScript"
+      inlineScript: |
+        APP_NAME_ENV="$(APP_SERVICE_NAME)"
+
+        # For dev we deploy directly; for staging we use the staging slot
+        if [ "${{ parameters.environmentSuffix }}" = "dev" ]; then
+          az webapp config container set \
+            --name "$APP_NAME_ENV" \
+            --resource-group "$(RESOURCE_GROUP)" \
+            --container-image-name "$(IMAGE_NAME):${{ parameters.imageTag }}"
+
+          az webapp restart --name "$APP_NAME_ENV" --resource-group "$(RESOURCE_GROUP)"
+        else
+          az webapp config container set \
+            --name "$APP_NAME_ENV" \
+            --resource-group "$(RESOURCE_GROUP)" \
+            --slot "${{ parameters.environmentSuffix }}" \
+            --container-image-name "$(IMAGE_NAME):${{ parameters.imageTag }}"
+
+          az webapp restart \
+            --name "$APP_NAME_ENV" \
+            --resource-group "$(RESOURCE_GROUP)" \
+            --slot "${{ parameters.environmentSuffix }}"
+        fi
+
+        # Tag deployment with ticket number
+        az webapp update \
+          --name "$APP_NAME_ENV" \
+          --resource-group "$(RESOURCE_GROUP)" \
+          --set tags.ticket="${{ parameters.ticketNumber }}" \
+          --set tags.imageTag="${{ parameters.imageTag }}" 2>/dev/null || true
+
+        echo "Deployed ${{ parameters.imageTag }} to ${{ parameters.environmentSuffix }} (ticket: ${{ parameters.ticketNumber }})"
